@@ -7,8 +7,8 @@ Gerado a partir das migrations aplicadas em PostgreSQL local/PGlite e dos arquiv
 | Nome | Parâmetros SQL | Retorno | Chamadores | Autenticado | Anônimo |
 |---|---|---|---|---|---|
 | cancel_service | p_service_id uuid, p_return_materials uuid[] | void | src/pages/Services.tsx | true | false |
-| cash_register_history | p_limit integer DEFAULT 90, p_before date DEFAULT NULL::date | jsonb | src/pages/Cash.tsx | true | false |
 | cash_register_snapshot | p_cash_register_id uuid DEFAULT NULL::uuid | jsonb | src/pages/Cash.tsx | true | false |
+| cash_session_history | p_limit integer DEFAULT 90, p_before uuid DEFAULT NULL::uuid | jsonb | src/pages/Cash.tsx | true | false |
 | close_cash_register | p_cash_register_id uuid, p_counted_cash numeric, p_reason text DEFAULT NULL::text | jsonb | src/pages/Cash.tsx | true | false |
 | create_product | p_data jsonb, p_code text | uuid | src/pages/Products.tsx | true | false |
 | delete_draft_service | p_service_id uuid | void | src/pages/Services.tsx | true | false |
@@ -18,10 +18,10 @@ Gerado a partir das migrations aplicadas em PostgreSQL local/PGlite e dos arquiv
 | get_product_balances |  | jsonb | src/lib/data.ts | true | false |
 | import_products | p_data jsonb | jsonb | src/pages/Import.tsx | true | false |
 | maintenance_overview | p_today date | TABLE(service_type_id uuid, client_appliance_id uuid, client_id uuid, client_name text, appliance_name text, appliance_description text, appliance_location text, last_maintenance_date date, next_maintenance_date date, interval_months integer, alert_days integer, days_until integer) | src/context/MaintenanceContext.tsx | true | false |
-| open_cash_register | p_register_date date, p_opening_balance numeric | uuid | src/pages/Cash.tsx | true | false |
+| open_cash_session | p_opened_at timestamp with time zone, p_opening_balance numeric | uuid | src/pages/Cash.tsx | true | false |
 | permanently_delete_archived_client | p_client_id uuid, p_confirmation_name text | void | src/pages/Clients.tsx | true | false |
-| record_cash_movement | p_cash_register_id uuid, p_type text, p_description text, p_amount numeric, p_payment_method text, p_reason text DEFAULT NULL::text | uuid | src/pages/Cash.tsx | true | false |
-| record_cash_movement | p_cash_register_id uuid, p_type text, p_description text, p_amount numeric, p_payment_method text, p_reason text, p_request_id uuid | uuid | src/pages/Cash.tsx | true | false |
+| record_cash_movement | p_cash_register_id uuid, p_type text, p_description text, p_amount numeric, p_payment_method text, p_reason text DEFAULT NULL::text, p_movement_date date DEFAULT NULL::date | uuid | src/pages/Cash.tsx | true | false |
+| record_cash_movement | p_cash_register_id uuid, p_type text, p_description text, p_amount numeric, p_payment_method text, p_reason text, p_movement_date date, p_request_id uuid | uuid | src/pages/Cash.tsx | true | false |
 | register_movement | p_product_id uuid, p_type text, p_quantity numeric, p_unit_cost numeric DEFAULT 0, p_responsible text DEFAULT ''::text, p_notes text DEFAULT ''::text, p_request_id uuid DEFAULT NULL::uuid | uuid | src/pages/Movements.tsx | true | false |
 | register_payment | p_service_id uuid, p_payment_date date, p_payment_method text, p_expected_version integer DEFAULT NULL::integer | void | src/pages/Services.tsx | true | false |
 | release_product_code_reservation | p_code text | void | src/pages/Products.tsx | true | false |
@@ -104,6 +104,7 @@ Gerado a partir das migrations aplicadas em PostgreSQL local/PGlite e dos arquiv
 
 - appointments: appointments_capture_actor — CREATE TRIGGER appointments_capture_actor BEFORE INSERT ON public.appointments FOR EACH ROW EXECUTE FUNCTION capture_appointment_actor()
 - appointments: appointments_validate_duration — CREATE TRIGGER appointments_validate_duration BEFORE INSERT OR UPDATE OF duration_minutes ON public.appointments FOR EACH ROW EXECUTE FUNCTION validate_appointment_duration()
+- cash_registers: guard_cash_register_date — CREATE TRIGGER guard_cash_register_date BEFORE INSERT OR UPDATE OF register_date ON public.cash_registers FOR EACH ROW EXECUTE FUNCTION guard_cash_register_date()
 - performed_services: performed_services_capture_maintenance — CREATE TRIGGER performed_services_capture_maintenance BEFORE INSERT ON public.performed_services FOR EACH ROW EXECUTE FUNCTION capture_performed_service_maintenance_snapshot()
 - products: products_code_guard — CREATE TRIGGER products_code_guard BEFORE INSERT OR UPDATE OF code ON public.products FOR EACH ROW EXECUTE FUNCTION consume_product_code_reservation()
 - services: services_authenticated_actor — CREATE TRIGGER services_authenticated_actor BEFORE INSERT OR UPDATE OF technician, technician_id ON public.services FOR EACH ROW EXECUTE FUNCTION set_service_actor()
@@ -134,6 +135,9 @@ Gerado a partir das migrations aplicadas em PostgreSQL local/PGlite e dos arquiv
 - 20261001180000_appointments.sql
 - 20261001190000_service_actor_and_appointment_hours.sql
 - 20261002100000_audit_integrity.sql
+- 20261002120000_retroactive_cash.sql
+- 20261002130000_cash_movement_date.sql
+- 20261006120000_continuous_cash_sessions.sql
 
 ## Arquivos inventariados
 
@@ -149,6 +153,7 @@ Gerado a partir das migrations aplicadas em PostgreSQL local/PGlite e dos arquiv
 - src/context/ThemeContext.tsx (41 linhas)
 - src/index.css (232 linhas)
 - src/lib/appointments.ts (56 linhas)
+- src/lib/cashDates.ts (31 linhas)
 - src/lib/data.ts (18 linhas)
 - src/lib/maintenance.ts (19 linhas)
 - src/lib/overlays.ts (12 linhas)
@@ -159,7 +164,7 @@ Gerado a partir das migrations aplicadas em PostgreSQL local/PGlite e dos arquiv
 - src/main.tsx (11 linhas)
 - src/pages/Appointments.tsx (145 linhas)
 - src/pages/AuthPage.tsx (243 linhas)
-- src/pages/Cash.tsx (470 linhas)
+- src/pages/Cash.tsx (480 linhas)
 - src/pages/Clients.tsx (530 linhas)
 - src/pages/Dashboard.tsx (314 linhas)
 - src/pages/Import.tsx (296 linhas)

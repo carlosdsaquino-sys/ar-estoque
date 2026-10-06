@@ -318,7 +318,7 @@ const paidArchivedVisit=await rpc('save_service_visit',[null,{...visit,client_id
 const paidArchivedNumber=(await sql('SELECT number FROM services WHERE id=$1',[paidArchivedVisit]))[0].number;
 await db.exec('RESET ROLE');
 const paidArchivedEvent=(await sql("INSERT INTO service_payment_events(service_id,amount,payment_date,payment_method,paid_by,posted_to_cash) VALUES($1,100,$2,'pix',$3,true) RETURNING id",[paidArchivedVisit,registerDate,admin]))[0].id;
-const paidArchivedMovement=(await sql("INSERT INTO cash_movements(cash_register_id,type,description,amount,payment_method,source,service_id,payment_event_id,created_by,created_by_name) VALUES($1,'entrada',$2,100,'pix','service_payment',$3,$4,$5,'Cj') RETURNING id",[cashRegister,`Pagamento do Serviço #${paidArchivedNumber}`,paidArchivedVisit,paidArchivedEvent,admin]))[0].id;
+const paidArchivedMovement=(await sql("INSERT INTO cash_movements(cash_register_id,type,description,amount,payment_method,source,service_id,payment_event_id,movement_date,created_by,created_by_name) VALUES($1,'entrada',$2,100,'pix','service_payment',$3,$4,$6,$5,'Cj') RETURNING id",[cashRegister,`Pagamento do Serviço #${paidArchivedNumber}`,paidArchivedVisit,paidArchivedEvent,admin,registerDate]))[0].id;
 await db.exec('SET ROLE authenticated');
 await rpc('set_client_archived',[clientWithPayment,true]);
 await rpc('permanently_delete_archived_client',[clientWithPayment,'Cliente com pagamento']);
@@ -484,11 +484,98 @@ equal((await sql('SELECT created_by,created_by_name FROM appointments WHERE id=$
 // Reopen only an isolated local fixture to exercise retry after closure.
 await db.exec('RESET ROLE');await sql("UPDATE cash_registers SET status='aberto',closing_balance=NULL,expected_cash=NULL,counted_cash=NULL,difference=NULL,closing_reason=NULL,closed_by=NULL,closed_by_name='',closed_at=NULL WHERE id=$1",[cashRegister]);await as(admin);
 const cashRequest=crypto.randomUUID();
-const cashRetry=await rpc('record_cash_movement',[cashRegister,'entrada','Auditoria idempotência',5,'dinheiro',null,cashRequest]);
-equal(await rpc('record_cash_movement',[cashRegister,'entrada','Auditoria idempotência',5,'dinheiro',null,cashRequest]),cashRetry);
+const cashRetry=await rpc('record_cash_movement',[cashRegister,'entrada','Auditoria idempotência',5,'dinheiro',null,registerDate,cashRequest]);
+equal(await rpc('record_cash_movement',[cashRegister,'entrada','Auditoria idempotência',5,'dinheiro',null,registerDate,cashRequest]),cashRetry);
 equal((await rpc('cash_register_snapshot',[cashRegister])).movements.filter(m=>m.id===cashRetry).length,1);
-await fails(()=>rpc('record_cash_movement',[cashRegister,'entrada','Auditoria idempotência',6,'dinheiro',null,cashRequest]),/dados diferentes/);
+await fails(()=>rpc('record_cash_movement',[cashRegister,'entrada','Auditoria idempotência',6,'dinheiro',null,registerDate,cashRequest]),/dados diferentes/);
 const finalCash=await rpc('cash_register_snapshot',[cashRegister]);await rpc('close_cash_register',[cashRegister,finalCash.expected_cash_live,null]);
-equal(await rpc('record_cash_movement',[cashRegister,'entrada','Auditoria idempotência',5,'dinheiro',null,cashRequest]),cashRetry);
+equal(await rpc('record_cash_movement',[cashRegister,'entrada','Auditoria idempotência',5,'dinheiro',null,registerDate,cashRequest]),cashRetry);
 }
-await db.close();console.log(`PASS: migrations and ${checks} database assertions (roles, atomic rollback, idempotency, corrections, payments, returns, import, preventive maintenance).`);
+// Retroactive register: relative dates keep this suite independent of wall-clock day.
+{
+await as(admin);
+async function inspectCash(q,p=[]) { await db.exec('RESET ROLE'); try { return await sql(q,p); } finally { await db.exec('SET ROLE authenticated'); } }
+const dates=(await inspectCash("SELECT ((clock_timestamp() AT TIME ZONE 'America/Sao_Paulo')::date-1)::text past, ((clock_timestamp() AT TIME ZONE 'America/Sao_Paulo')::date+1)::text future, (clock_timestamp() AT TIME ZONE 'America/Sao_Paulo')::date::text today"))[0];
+await fails(()=>rpc('open_cash_register',[dates.future,500]),/data futura/);
+await fails(()=>rpc('open_cash_register',[null,500]),/Informe a data/);
+await fails(()=>rpc('open_cash_register',[dates.past,-1]),/saldo inicial/);
+await as(null);await fails(()=>rpc('open_cash_register',[dates.past,500]),/permission denied/);
+const retroOperator=crypto.randomUUID();
+await db.exec('RESET ROLE');await sql('INSERT INTO auth.users(id) VALUES($1)',[retroOperator]);
+await as(admin);await rpc('set_user_access',[retroOperator,'operador',true]);
+await as(retroOperator);
+const retro=await rpc('open_cash_register',[dates.past,500]);
+let snap=await rpc('cash_register_snapshot',[retro]);
+equal(snap.register_date,dates.past);equal(snap.opening_balance,500);
+equal((await inspectCash("SELECT (opened_at AT TIME ZONE 'America/Sao_Paulo')::date::text d FROM cash_registers WHERE id=$1",[retro]))[0].d,dates.today);
+await fails(()=>rpc('open_cash_register',[dates.past,0]),/Outro caixa está aberto/);
+await fails(()=>rpc('open_cash_register',['2000-01-01',0]),/Outro caixa está aberto/);
+await rpc('record_cash_movement',[retro,'entrada','Entrada retroativa',20,'dinheiro',null,dates.past,crypto.randomUUID()]);
+await rpc('record_cash_movement',[retro,'saida','Saída retroativa',50,'dinheiro',null,dates.past,crypto.randomUUID()]);
+await fails(()=>rpc('record_cash_movement',[retro,'entrada','Data futura',1,'dinheiro',null,dates.future,crypto.randomUUID()]),/data futura/);
+const nextDayMovement=await rpc('record_cash_movement',[retro,'entrada','Dia seguinte',100,'dinheiro',null,dates.today,crypto.randomUUID()]);
+equal((await rpc('cash_register_snapshot',[null])).id,retro);
+let manualRows=await inspectCash("SELECT movement_date::text d,(created_at AT TIME ZONE 'America/Sao_Paulo')::date::text created_day FROM cash_movements WHERE cash_register_id=$1 AND source='manual' ORDER BY created_at",[retro]);
+equal(manualRows.filter(r=>r.d===dates.past).length,2);
+equal(manualRows.filter(r=>r.d===dates.today).length,1);
+equal(manualRows.every(r=>r.created_day===dates.today),true);
+await fails(()=>rpc('record_cash_movement',[retro,'ajuste','Correção',10,'dinheiro','Conferência']),/administradores/);
+await as(admin);
+await rpc('record_cash_movement',[retro,'ajuste','Correção',10,'dinheiro','Conferência',dates.past,crypto.randomUUID()]);
+const retroService=await rpc('save_service',[null,{...input,description:'Recebimento retroativo',labor_value:300,discount:0},[],true,crypto.randomUUID(),null]);
+await rpc('register_payment',[retroService,dates.past,'pix']);await rpc('register_payment',[retroService,dates.past,'pix']);
+let rows=await inspectCash("SELECT cash_register_id,created_at,payment_event_id FROM cash_movements WHERE service_id=$1 AND source='service_payment'",[retroService]);
+equal(rows.length,1);equal(rows[0].cash_register_id,retro);
+const originalTimestamp=rows[0].created_at;
+equal((await inspectCash("SELECT (created_at AT TIME ZONE 'America/Sao_Paulo')::date::text d FROM cash_movements WHERE payment_event_id=$1",[rows[0].payment_event_id]))[0].d,dates.today);
+equal((await inspectCash("SELECT movement_date::text d FROM cash_movements WHERE payment_event_id=$1",[rows[0].payment_event_id]))[0].d,dates.past);
+await rpc('reverse_payment',[retroService,'Correção retroativa']);await rpc('reverse_payment',[retroService,'Retry']);
+rows=await inspectCash("SELECT cash_register_id,reversal_of FROM cash_movements WHERE service_id=$1 AND source='payment_reversal'",[retroService]);
+equal(rows.length,1);equal(rows[0].cash_register_id,retro);equal(Boolean(rows[0].reversal_of),true);
+equal((await inspectCash("SELECT created_at FROM cash_movements WHERE service_id=$1 AND source='service_payment'",[retroService]))[0].created_at,originalTimestamp);
+snap=await rpc('cash_register_snapshot',[retro]);
+equal(snap.income,420);equal(snap.outgoing,350);equal(snap.adjustment,10);equal(snap.expected_balance,580);equal(snap.expected_cash_live,580);
+await rpc('close_cash_register',[retro,580,null]);
+const history=(await rpc('cash_register_history',[90])).find(r=>r.id===retro);
+equal(history.register_date,dates.past);equal(history.closing_balance,580);equal(history.difference,0);
+equal((await inspectCash("SELECT (closed_at AT TIME ZONE 'America/Sao_Paulo')::date::text d FROM cash_registers WHERE id=$1",[retro]))[0].d,dates.today);
+const sameDaySession=await rpc('open_cash_session',[`${dates.past}T08:00:00-03:00`,0]);
+equal(new Date((await rpc('cash_register_snapshot',[sameDaySession])).opened_at).toISOString(),`${dates.past}T11:00:00.000Z`);
+await rpc('close_cash_register',[sameDaySession,0,null]);
+const sessionPage=await rpc('cash_session_history',[1,null]);
+equal(sessionPage.length,1);
+equal((await rpc('cash_session_history',[200,sessionPage[0].id])).some(row=>row.id===sessionPage[0].id),false);
+equal(Boolean(nextDayMovement),true);
+const multiDay=await rpc('open_cash_session',['2000-01-01T08:00:00-03:00',0]);
+for (const [day,type,amount] of [['2000-01-01','entrada',100],['2000-01-02','entrada',200],['2000-01-03','saida',50]]) {
+  await rpc('record_cash_movement',[multiDay,type,'Sessão vários dias',amount,'dinheiro',null,day,crypto.randomUUID()]);
+  equal((await rpc('cash_register_snapshot',[null])).id,multiDay);
+}
+// Earlier dates are also accepted, independently of the session opening date.
+await rpc('record_cash_movement',[multiDay,'ajuste','Anterior à abertura',1,'pix','Correção','1999-12-31',crypto.randomUUID()]);
+const currentDayService=await rpc('save_service',[null,{...input,description:'Pagamento em sessão antiga',labor_value:25,discount:0},[],true,crypto.randomUUID(),null]);
+await rpc('register_payment',[currentDayService,dates.today,'pix']);
+await rpc('register_payment',[currentDayService,dates.today,'pix']);
+let currentDayRows=(await rpc('cash_register_snapshot',[multiDay])).movements.filter(m=>m.service_id===currentDayService);
+equal(currentDayRows.length,1);equal(currentDayRows[0].movement_date,dates.today);
+await rpc('reverse_payment',[currentDayService,'Estorno na mesma sessão']);
+await rpc('reverse_payment',[currentDayService,'Repetição']);
+currentDayRows=(await rpc('cash_register_snapshot',[multiDay])).movements.filter(m=>m.service_id===currentDayService);
+equal(currentDayRows.length,2);
+await fails(()=>rpc('open_cash_session',[`${dates.future}T08:00:00-03:00`,0]),/data futura/);
+const multiSnap=await rpc('cash_register_snapshot',[multiDay]);
+equal(multiSnap.expected_cash_live,250);equal(multiSnap.expected_balance,251);
+await rpc('close_cash_register',[multiDay,250,null]);
+const closedMulti=await rpc('cash_register_snapshot',[multiDay]);
+equal(closedMulti.opened_at,multiSnap.opened_at);equal(closedMulti.status,'fechado');
+equal(new Date(closedMulti.closed_at)>new Date(closedMulti.opened_at),true);
+equal(closedMulti.movements.map(m=>m.created_at),multiSnap.movements.map(m=>m.created_at));
+
+await fails(()=>rpc('record_cash_movement',[retro,'entrada','Fechado',1,'pix',null]),/caixa aberto/);
+// Trigger protects bypasses as well; RESET ROLE is confined to the ephemeral test DB.
+await db.exec('RESET ROLE');
+await fails(()=>sql("INSERT INTO cash_registers(register_date,opening_balance,opening_user_name) VALUES($1,0,'Teste')",[dates.future]),/data futura/);
+await fails(()=>sql('UPDATE cash_registers SET register_date=$1 WHERE id=$2',['2000-01-01',retro]),/não pode ser alterada/);
+await as(admin);
+}
+await db.close();console.log(`PASS: migrations and ${checks} database assertions (roles, atomic rollback, idempotency, corrections, payments, returns, import, preventive maintenance, retroactive cash).`);

@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import ts from 'typescript';
 import { readFileSync } from 'node:fs';
+const cashOutput=ts.transpileModule(readFileSync('src/lib/cashDates.ts','utf8'),{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;
+const cashDates=await import('data:text/javascript;base64,'+Buffer.from(cashOutput).toString('base64'));
+assert.equal(cashDates.businessToday(new Date('2026-10-02T02:59:00Z')),'2026-10-01');
+assert.equal(cashDates.businessToday(new Date('2026-10-02T03:00:00Z')),'2026-10-02');
+assert.equal(cashDates.cashEventDate('2026-10-02T18:01:00Z'),'02/10/2026');
+assert.equal(cashDates.cashEventTime('2026-10-02T18:01:00Z'),'15:01');
+assert.equal(cashDates.cashEventDateTime('2026-10-02T02:59:00Z'),'01/10/2026 23:59');
+console.log('PASS: cash event date/time and operational today use São Paulo timezone, including midnight boundary.');
 process.env.TZ='America/Sao_Paulo';
 const source=readFileSync('src/lib/utils.ts','utf8');
 const {outputText}=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}});

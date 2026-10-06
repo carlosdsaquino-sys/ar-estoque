@@ -3,9 +3,10 @@ import { Banknote, CalendarDays, CheckCircle2, Clock3, Eye, Minus, Plus, Refresh
 import { dialogAlert, dialogConfirm } from '@/components/DialogProvider';
 import { Badge, Button, EmptyState, ErrorState, Input, LoadingSpinner, Modal, PageHeader, Select, Textarea } from '@/components/ui';
 import { useAuth } from '@/context/AuthContext';
-import { operationId, formatCurrency, formatDate, formatDateTime, paymentMethodLabels } from '@/lib/utils';
+import { operationId, formatCurrency, formatDate, paymentMethodLabels } from '@/lib/utils';
 import { errorMessage } from '@/lib/utils';
 import { supabase } from '@/lib/supabase';
+import { businessToday, cashEventTime as timeOnly, cashEventDateTime as formatDateTime, cashDuration, businessDateTime } from '@/lib/cashDates';
 
 type PaymentMethod = 'dinheiro' | 'pix' | 'cartao' | 'transferencia' | 'outro';
 type MovementType = 'entrada' | 'saida' | 'ajuste';
@@ -20,6 +21,7 @@ type CashMovement = {
   service_number: number | null;
   reason: string | null;
   created_by_name: string;
+  movement_date: string;
   created_at: string;
 };
 type CashRegister = {
@@ -64,18 +66,6 @@ function movementOrigin(movement: CashMovement): string {
   return movement.type === 'ajuste' ? 'Ajuste manual' : 'Manual';
 }
 
-function timeOnly(value: string): string {
-  return new Intl.DateTimeFormat('pt-BR', { timeZone: 'America/Sao_Paulo', hour: '2-digit', minute: '2-digit' }).format(new Date(value));
-}
-
-function businessToday(): string {
-  const values = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit',
-  }).formatToParts(new Date());
-  const part = (type: Intl.DateTimeFormatPartTypes) => values.find(value => value.type === type)?.value ?? '';
-  return `${part('year')}-${part('month')}-${part('day')}`;
-}
-
 export default function Cash() {
   const { profile } = useAuth();
   const movementRequest = useRef<{payload:string;id:string}|null>(null);
@@ -99,7 +89,7 @@ export default function Cash() {
     try {
       const [snapshot, historyResult] = await Promise.all([
         supabase.rpc('cash_register_snapshot', { p_cash_register_id: null }),
-        supabase.rpc('cash_register_history', { p_limit: 91, p_before: null }),
+        supabase.rpc('cash_session_history', { p_limit: 91, p_before: null }),
       ]);
       if (snapshot.error) throw snapshot.error;
       if (historyResult.error) throw historyResult.error;
@@ -118,8 +108,8 @@ export default function Cash() {
   useEffect(() => { void load(); }, [load]);
 
   async function submitOpen(date: string, openingBalance: number) {
-    const { error: openError } = await supabase.rpc('open_cash_register', {
-      p_register_date: date,
+    const { error: openError } = await supabase.rpc('open_cash_session', {
+      p_opened_at: `${date}:00-03:00`,
       p_opening_balance: openingBalance,
     });
     if (openError) { dialogAlert(openError.message); return false; }
@@ -128,7 +118,7 @@ export default function Cash() {
     return true;
   }
 
-  async function submitMovement(type: MovementType, description: string, amount: number, method: PaymentMethod, reason: string) {
+  async function submitMovement(type: MovementType, description: string, amount: number, method: PaymentMethod, reason: string, movementDate: string) {
     if (!register) return false;
     const payload = {
       p_cash_register_id: register.id,
@@ -137,6 +127,7 @@ export default function Cash() {
       p_amount: amount,
       p_payment_method: method,
       p_reason: reason || null,
+      p_movement_date: movementDate,
     };
     const { error: movementError } = await supabase.rpc('record_cash_movement', { ...payload, p_request_id: operationId(movementRequest, payload) });
     if (movementError) { dialogAlert(movementError.message); return false; }
@@ -166,10 +157,10 @@ export default function Cash() {
   }
 
   async function loadMoreHistory() {
-    const cursor = history[history.length - 1]?.register_date;
+    const cursor = history[history.length - 1]?.id;
     if (!cursor || loadingMoreHistory) return;
     setLoadingMoreHistory(true);
-    const { data, error: historyError } = await supabase.rpc('cash_register_history', { p_limit: 91, p_before: cursor });
+    const { data, error: historyError } = await supabase.rpc('cash_session_history', { p_limit: 91, p_before: cursor });
     if (historyError) dialogAlert(historyError.message);
     else {
       const rows = (data ?? []) as unknown as CashHistoryEntry[];
@@ -184,7 +175,7 @@ export default function Cash() {
 
   return (
     <div className="space-y-6">
-      <PageHeader title="Caixa" subtitle="Acompanhe entradas, saídas e conferência diária">
+      <PageHeader title="Caixa" subtitle="Acompanhe entradas, saídas e conferência da sessão">
         <Button variant="secondary" size="sm" onClick={() => void load(true)} disabled={refreshing}>
           <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} /> Atualizar
         </Button>
@@ -198,10 +189,11 @@ export default function Cash() {
                 <span className="rounded-xl bg-sky-100 p-2.5 text-sky-700 dark:bg-sky-900/50 dark:text-sky-300"><Wallet className="h-5 w-5" /></span>
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">Caixa de {formatDate(register.register_date)}</h2>
+                    <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">Caixa aberto</h2>
                     <Badge color="green">Aberto</Badge>
                   </div>
-                  <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">Aberto por {register.opening_user_name} às {timeOnly(register.opened_at)}</p>
+                  <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">Aberto desde {formatDateTime(register.opened_at)} · {register.opening_user_name} · Aberto há {cashDuration(register.opened_at)}</p>
+                  <p className="mt-1 text-sm text-slate-500">Última movimentação: {register.movements[0] ? formatDateTime(register.movements[0].created_at) : 'Nenhuma'}</p>
                 </div>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -236,8 +228,8 @@ export default function Cash() {
           <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm dark:border-slate-700 dark:bg-slate-900">
             <div className="flex items-center justify-between gap-3 border-b border-slate-200 px-4 py-4 dark:border-slate-700 sm:px-5">
               <div>
-                <h2 className="font-semibold text-slate-900 dark:text-slate-100">Movimentações do dia</h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400">Ajuste líquido: {formatCurrency(register.adjustment)}</p>
+                <h2 className="font-semibold text-slate-900 dark:text-slate-100">Movimentações da sessão</h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">Sessão contínua · Data operacional da movimentação; horário real do registro (Brasília).</p><p className="text-xs text-slate-500 dark:text-slate-400">Ajuste líquido: {formatCurrency(register.adjustment)}</p>
               </div>
               <span className="text-sm text-slate-500 dark:text-slate-400">{register.movements.length} registros</span>
             </div>
@@ -245,9 +237,9 @@ export default function Cash() {
               <EmptyState icon={CalendarDays} title="Nenhuma movimentação" description="Os pagamentos de serviços e os lançamentos manuais aparecerão aqui." />
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[780px] text-sm">
+                <table className="w-full min-w-[900px] text-sm">
                   <thead className="bg-slate-50 text-slate-600 dark:bg-slate-800 dark:text-slate-300"><tr>
-                    <th className="px-4 py-3 text-left font-medium">Horário</th><th className="px-4 py-3 text-left font-medium">Descrição</th>
+                    <th className="px-4 py-3 text-left font-medium">Data</th><th className="px-4 py-3 text-left font-medium">Horário</th><th className="px-4 py-3 text-left font-medium">Descrição</th>
                     <th className="px-4 py-3 text-left font-medium">Origem</th><th className="px-4 py-3 text-right font-medium">Entrada</th>
                     <th className="px-4 py-3 text-right font-medium">Saída</th><th className="px-4 py-3 text-left font-medium">Forma</th>
                     <th className="px-4 py-3 text-left font-medium">Usuário</th>
@@ -265,8 +257,8 @@ export default function Cash() {
           <div className="mx-auto max-w-lg text-center">
             <span className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-sky-100 text-sky-700 dark:bg-sky-900/50 dark:text-sky-300"><Wallet className="h-6 w-6" /></span>
             <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">Nenhum caixa aberto</h2>
-            <p className="mt-2 text-sm text-slate-500 dark:text-slate-400">Abra o caixa de hoje e informe o dinheiro físico que já existe antes das movimentações.</p>
-            <div className="mt-5 flex justify-center"><Button onClick={() => setShowOpenModal(true)}><Plus className="h-4 w-4" /> Abrir caixa de hoje</Button></div>
+            <p className="mt-2 text-sm text-slate-500 dark:text-slate-400">Informe a data/hora de abertura e informe o dinheiro físico que já existe antes das movimentações.</p>
+            <div className="mt-5 flex justify-center"><Button onClick={() => setShowOpenModal(true)}><Plus className="h-4 w-4" /> Abrir caixa</Button></div>
           </div>
         </section>
       )}
@@ -280,16 +272,16 @@ export default function Cash() {
           <EmptyState icon={Clock3} title="Nenhum caixa fechado" description="Quando um caixa for fechado, ele ficará disponível neste histórico." />
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[800px] text-sm">
+            <table className="w-full min-w-[1150px] text-sm">
               <thead className="bg-slate-50 text-slate-600 dark:bg-slate-800 dark:text-slate-300"><tr>
-                <th className="px-4 py-3 text-left font-medium">Data</th><th className="px-4 py-3 text-right font-medium">Saldo inicial</th>
+                <th className="px-4 py-3 text-left font-medium">Caixa / duração</th><th className="px-4 py-3 text-left font-medium">Aberto em / por</th><th className="px-4 py-3 text-left font-medium">Fechado em</th><th className="px-4 py-3 text-right font-medium">Saldo inicial</th>
                 <th className="px-4 py-3 text-right font-medium">Entradas</th><th className="px-4 py-3 text-right font-medium">Saídas</th>
                 <th className="px-4 py-3 text-right font-medium">Saldo final</th><th className="px-4 py-3 text-right font-medium">Diferença</th>
                 <th className="px-4 py-3 text-left font-medium">Fechado por</th><th className="px-4 py-3 text-center font-medium">Status</th><th className="px-4 py-3" />
               </tr></thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {history.map(entry => <tr key={entry.id} className="text-slate-700 dark:text-slate-300">
-                  <td className="whitespace-nowrap px-4 py-3">{formatDate(entry.register_date)}</td>
+                  <td className="whitespace-nowrap px-4 py-3">Caixa #{entry.id.slice(0, 8)}<p className="text-xs text-slate-500">{cashDuration(entry.opened_at, entry.closed_at ?? undefined)}</p></td><td className="whitespace-nowrap px-4 py-3">{formatDateTime(entry.opened_at)}<p className="text-xs text-slate-500">{entry.opening_user_name}</p></td><td className="whitespace-nowrap px-4 py-3">{entry.closed_at ? formatDateTime(entry.closed_at) : '—'}</td>
                   <td className="whitespace-nowrap px-4 py-3 text-right">{formatCurrency(entry.opening_balance)}</td>
                   <td className="whitespace-nowrap px-4 py-3 text-right text-green-700 dark:text-green-400">{formatCurrency(entry.income)}</td>
                   <td className="whitespace-nowrap px-4 py-3 text-right text-red-700 dark:text-red-400">{formatCurrency(entry.outgoing)}</td>
@@ -297,7 +289,7 @@ export default function Cash() {
                   <td className={`whitespace-nowrap px-4 py-3 text-right font-medium ${(entry.difference ?? 0) === 0 ? '' : 'text-amber-700 dark:text-amber-400'}`}>{formatCurrency(entry.difference ?? 0)}</td>
                   <td className="px-4 py-3">{entry.closed_by_name || '—'}</td>
                   <td className="px-4 py-3 text-center"><Badge color="gray">Fechado</Badge></td>
-                  <td className="px-4 py-3 text-right"><button type="button" onClick={() => void openHistory(entry)} className="rounded-lg p-2 text-slate-500 hover:bg-sky-50 hover:text-sky-700 dark:text-slate-400 dark:hover:bg-sky-950/40 dark:hover:text-sky-300" aria-label={`Ver caixa de ${formatDate(entry.register_date)}`} title="Consultar movimentações"><Eye className="h-4 w-4" /></button></td>
+                  <td className="px-4 py-3 text-right"><button type="button" onClick={() => void openHistory(entry)} className="rounded-lg p-2 text-slate-500 hover:bg-sky-50 hover:text-sky-700 dark:text-slate-400 dark:hover:bg-sky-950/40 dark:hover:text-sky-300" aria-label={`Ver caixa #${entry.id.slice(0, 8)}`} title="Consultar movimentações"><Eye className="h-4 w-4" /></button></td>
                 </tr>)}
               </tbody>
             </table>
@@ -307,7 +299,7 @@ export default function Cash() {
       </section>
 
       {showOpenModal && <OpenRegisterModal onClose={() => setShowOpenModal(false)} onSubmit={submitOpen} />}
-      {movementType && <MovementModal type={movementType} canAdjust={isAdmin} onClose={() => setMovementType(null)} onSubmit={submitMovement} />}
+      {movementType && register && <MovementModal type={movementType} canAdjust={isAdmin} onClose={() => setMovementType(null)} onSubmit={submitMovement} />}
       {showCloseModal && register && <CloseRegisterModal register={register} onClose={() => setShowCloseModal(false)} onSubmit={submitClose} />}
       {historyDetails && <RegisterDetailsModal register={historyDetails} onClose={() => setHistoryDetails(null)} />}
     </div>
@@ -332,7 +324,7 @@ function MovementRow({ movement }: { movement: CashMovement }) {
   const outgoing = movement.amount < 0 && movement.type !== 'ajuste';
   return (
     <tr className="text-slate-700 dark:text-slate-300">
-      <td className="whitespace-nowrap px-4 py-3 text-slate-500 dark:text-slate-400">{timeOnly(movement.created_at)}</td>
+      <td className="whitespace-nowrap px-4 py-3 text-slate-500 dark:text-slate-400">{formatDate(movement.movement_date)}</td><td title={`Registrado em ${formatDateTime(movement.created_at)}`} className="whitespace-nowrap px-4 py-3 text-slate-500 dark:text-slate-400">{timeOnly(movement.created_at)}</td>
       <td className="px-4 py-3"><p className="font-medium text-slate-900 dark:text-slate-100">{movement.description}</p>{movement.reason && <p className="text-xs text-slate-500 dark:text-slate-400">Motivo: {movement.reason}</p>}</td>
       <td className="whitespace-nowrap px-4 py-3">{movementOrigin(movement)}</td>
       <td className="whitespace-nowrap px-4 py-3 text-right font-medium text-green-700 dark:text-green-400">{incoming ? `+ ${formatCurrency(movement.amount)}` : movement.type === 'ajuste' && movement.amount > 0 ? `+ ${formatCurrency(movement.amount)}` : '—'}</td>
@@ -344,19 +336,29 @@ function MovementRow({ movement }: { movement: CashMovement }) {
 }
 
 function OpenRegisterModal({ onClose, onSubmit }: { onClose: () => void; onSubmit: (date: string, balance: number) => Promise<boolean> }) {
+  const [date, setDate] = useState(businessDateTime);
   const [balance, setBalance] = useState('0,00');
   const [saving, setSaving] = useState(false);
   async function submit(event: React.FormEvent) {
     event.preventDefault();
     if (saving) return;
+    if (!date) { dialogAlert('Informe a data/hora de abertura.'); return; }
+    if (date > businessDateTime()) { dialogAlert('Não é possível abrir um caixa para uma data futura.'); return; }
     const amount = parseAmount(balance);
     if (!Number.isFinite(amount) || amount < 0) { dialogAlert('Informe um saldo inicial válido, igual ou maior que zero.'); return; }
     setSaving(true);
-    try { await onSubmit(businessToday(), amount); } catch { dialogAlert('Não foi possível abrir o caixa. Tente novamente.'); } finally { setSaving(false); }
+    try {
+      if (date.slice(0, 10) < businessToday() && !await dialogConfirm(
+        `Você está abrindo uma sessão com início em ${formatDate(date.slice(0, 10))} embora hoje seja ${formatDate(businessToday())}. Confirme para continuar.`,
+        { title: 'Abrir caixa retroativamente?', confirmLabel: 'Abrir caixa', cancelLabel: 'Voltar' },
+      )) return;
+      await onSubmit(date, amount);
+    } catch { dialogAlert('Não foi possível abrir o caixa. Tente novamente.'); } finally { setSaving(false); }
   }
   return <Modal open onClose={() => { if (!saving) onClose(); }} title="Abrir caixa" size="sm">
     <form onSubmit={submit} className="space-y-4">
-      <Input label="Data" type="date" value={businessToday()} readOnly className={fieldClass} />
+      <Input label="Data/hora de abertura" type="datetime-local" value={date} onChange={event => setDate(event.target.value)} max={businessDateTime()} required disabled={saving} className={fieldClass} />
+      {date && date.slice(0, 10) < businessToday() && <p className="text-xs text-amber-700 dark:text-amber-400">Você está abrindo uma sessão com abertura anterior à data atual.</p>}
       <Input label="Saldo inicial em dinheiro (R$)" inputMode="decimal" value={balance} onChange={event => setBalance(event.target.value)} className={fieldClass} />
       <p className="text-xs text-slate-500 dark:text-slate-400">Informe o valor físico que já está no caixa. Será permitido apenas um caixa aberto por vez.</p>
       <div className="flex justify-end gap-2"><Button variant="secondary" type="button" onClick={onClose} disabled={saving}>Cancelar</Button><Button type="submit" disabled={saving}>{saving ? 'Abrindo...' : 'Abrir caixa'}</Button></div>
@@ -364,9 +366,10 @@ function OpenRegisterModal({ onClose, onSubmit }: { onClose: () => void; onSubmi
   </Modal>;
 }
 
-function MovementModal({ type, canAdjust, onClose, onSubmit }: { type: MovementType; canAdjust: boolean; onClose: () => void; onSubmit: (type: MovementType, description: string, amount: number, method: PaymentMethod, reason: string) => Promise<boolean> }) {
+function MovementModal({ type, canAdjust, onClose, onSubmit }: { type: MovementType; canAdjust: boolean; onClose: () => void; onSubmit: (type: MovementType, description: string, amount: number, method: PaymentMethod, reason: string, movementDate: string) => Promise<boolean> }) {
   const [description, setDescription] = useState('');
   const [amount, setAmount] = useState('');
+  const [movementDate, setMovementDate] = useState(businessToday);
   const [method, setMethod] = useState<PaymentMethod>('dinheiro');
   const [reason, setReason] = useState('');
   const [saving, setSaving] = useState(false);
@@ -379,15 +382,20 @@ function MovementModal({ type, canAdjust, onClose, onSubmit }: { type: MovementT
       dialogAlert(type === 'ajuste' ? 'Informe uma descrição e um valor de ajuste diferente de zero.' : 'Informe uma descrição e um valor maior que zero.');
       return;
     }
+    if (!movementDate) { dialogAlert('Informe a data da movimentação.'); return; }
+    if (movementDate > businessToday()) { dialogAlert('Não é possível registrar uma movimentação em uma data futura.'); return; }
     if (type === 'ajuste' && (!canAdjust || !reason.trim())) { dialogAlert('Ajustes exigem permissão de administrador e motivo.'); return; }
     setSaving(true);
-    try { await onSubmit(type, description.trim(), parsed, method, reason.trim()); } catch { dialogAlert('Não foi possível registrar o movimento. Tente novamente.'); } finally { setSaving(false); }
+    try {
+      await onSubmit(type, description.trim(), parsed, method, reason.trim(), movementDate);
+    } catch { dialogAlert('Não foi possível registrar o movimento. Tente novamente.'); } finally { setSaving(false); }
   }
   return <Modal open onClose={() => { if (!saving) onClose(); }} title={title} size="sm">
     <form onSubmit={submit} className="space-y-4">
       {type === 'ajuste' && <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">Valor positivo acrescenta saldo; valor negativo reduz o saldo. O ajuste fica registrado no histórico.</div>}
       <Input label="Descrição *" value={description} onChange={event => setDescription(event.target.value)} required maxLength={200} placeholder={type === 'saida' ? 'Ex.: Combustível' : type === 'entrada' ? 'Ex.: Troco recebido' : 'Ex.: Correção de saldo'} className={fieldClass} />
       <Input label={type === 'ajuste' ? 'Valor do ajuste (R$)' : 'Valor (R$)'} inputMode="decimal" value={amount} onChange={event => setAmount(event.target.value)} required className={fieldClass} />
+      <Input label="Data da movimentação *" type="date" value={movementDate} onChange={event => setMovementDate(event.target.value)} max={businessToday()} required disabled={saving} className={fieldClass} />
       <Select label="Forma de pagamento" value={method} onChange={event => setMethod(event.target.value as PaymentMethod)} className={fieldClass}>
         {paymentMethods.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
       </Select>
@@ -439,10 +447,10 @@ function CloseRegisterModal({ register, onClose, onSubmit }: { register: CashReg
 }
 
 function RegisterDetailsModal({ register, onClose }: { register: CashRegister; onClose: () => void }) {
-  return <Modal open onClose={onClose} title={`Caixa de ${formatDate(register.register_date)}`} size="xl">
+  return <Modal open onClose={onClose} title={`Caixa #${register.id.slice(0, 8)}`} size="xl">
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-slate-500 dark:text-slate-400">
-        <Badge color="gray">Fechado</Badge><span>Aberto por {register.opening_user_name}</span>
+        <Badge color="gray">Fechado</Badge><span>Aberto desde {formatDateTime(register.opened_at)} · {register.opening_user_name} · Aberto há {cashDuration(register.opened_at)}</span>
         {register.closed_at && <span>Fechado por {register.closed_by_name} em {formatDateTime(register.closed_at)}</span>}
       </div>
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -459,8 +467,8 @@ function RegisterDetailsModal({ register, onClose }: { register: CashRegister; o
       </div>
       <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-700">
         <table className="w-full min-w-[650px] text-sm">
-          <thead className="bg-slate-50 text-slate-600 dark:bg-slate-800 dark:text-slate-300"><tr><th className="px-3 py-2 text-left">Horário</th><th className="px-3 py-2 text-left">Descrição / origem</th><th className="px-3 py-2 text-left">Forma</th><th className="px-3 py-2 text-right">Valor</th><th className="px-3 py-2 text-left">Usuário</th></tr></thead>
-          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">{register.movements.map(m => <tr key={m.id} className="text-slate-700 dark:text-slate-300"><td className="whitespace-nowrap px-3 py-2">{timeOnly(m.created_at)}</td><td className="px-3 py-2">{m.description}<span className="ml-2 text-xs text-slate-500">{movementOrigin(m)}</span>{m.reason && <p className="text-xs text-slate-500">{m.reason}</p>}</td><td className="px-3 py-2">{paymentMethodLabels[m.payment_method]}</td><td className="whitespace-nowrap px-3 py-2 text-right">{formatCurrency(m.amount)}</td><td className="px-3 py-2">{m.created_by_name}</td></tr>)}</tbody>
+          <thead className="bg-slate-50 text-slate-600 dark:bg-slate-800 dark:text-slate-300"><tr><th className="px-3 py-2 text-left">Data</th><th className="px-3 py-2 text-left">Horário</th><th className="px-3 py-2 text-left">Descrição / origem</th><th className="px-3 py-2 text-left">Forma</th><th className="px-3 py-2 text-right">Valor</th><th className="px-3 py-2 text-left">Usuário</th></tr></thead>
+          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">{register.movements.map(m => <tr key={m.id} className="text-slate-700 dark:text-slate-300"><td className="whitespace-nowrap px-3 py-2">{formatDate(m.movement_date)}</td><td title={`Registrado em ${formatDateTime(m.created_at)}`} className="whitespace-nowrap px-3 py-2">{timeOnly(m.created_at)}</td><td className="px-3 py-2">{m.description}<span className="ml-2 text-xs text-slate-500">{movementOrigin(m)}</span>{m.reason && <p className="text-xs text-slate-500">{m.reason}</p>}</td><td className="px-3 py-2">{paymentMethodLabels[m.payment_method]}</td><td className="whitespace-nowrap px-3 py-2 text-right">{formatCurrency(m.amount)}</td><td className="px-3 py-2">{m.created_by_name}</td></tr>)}</tbody>
         </table>
       </div>
       <div className="flex justify-end"><Button variant="secondary" onClick={onClose}>Fechar</Button></div>

@@ -14,6 +14,8 @@ const migrations = (await readdir('supabase/migrations')).sort();
 for (const migration of migrations) await db.exec(await readFile(`supabase/migrations/${migration}`, 'utf8'));
 // New migration must be safe to reapply without erasing business data.
 await db.exec(await readFile('supabase/migrations/20261002100000_audit_integrity.sql', 'utf8'));
+await db.exec(await readFile('supabase/migrations/20261002120000_retroactive_cash.sql', 'utf8'));
+await db.exec(await readFile('supabase/migrations/20261002130000_cash_movement_date.sql', 'utf8'));
 
 const sources = [];
 async function scan(directory) {
