@@ -127,9 +127,18 @@ export default function Cash() {
       p_amount: amount,
       p_payment_method: method,
       p_reason: reason || null,
-      p_movement_date: movementDate,
+      p_movement_date: movementDate || null,
+      p_request_id: operationId(movementRequest, {
+        p_cash_register_id: register.id,
+        p_type: type,
+        p_description: description,
+        p_amount: amount,
+        p_payment_method: method,
+        p_reason: reason || null,
+        p_movement_date: movementDate || null,
+      }),
     };
-    const { error: movementError } = await supabase.rpc('record_cash_movement', { ...payload, p_request_id: operationId(movementRequest, payload) });
+    const { error: movementError } = await supabase.rpc('record_cash_movement', payload);
     if (movementError) { dialogAlert(movementError.message); return false; }
     movementRequest.current = null;
     setMovementType(null);
